@@ -16,7 +16,8 @@
  *    die vollständige Fassung mitgespeichert (im Speicher des Builds – nach
  *    einem Update nie veraltet). So wechseln die Menüs auch offline weich, mit
  *    Animation, und Laufendes (Musik, Timer) bleibt an. Vorab-Abrufe
- *    (Prefetch) werden nie aus dem Speicher bedient – nur echte Seitenwechsel.
+ *    (Prefetch) bekommen ihre eigenen Teil-Antworten (`segments`), nie die
+ *    ganze Seite (siehe `rsc`).
  *    Klappt etwas nicht, lädt Next die Seite „hart" – die kommt ebenfalls aus
  *    dem Speicher.
  *  - Hintergrundmusik (`media` in precache.json, ~16 MB): NICHT beim
@@ -37,7 +38,7 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
       const res = await fetch("/precache.json", { cache: "no-store" });
-      const { version, urls, media = [], pages = [] } = await res.json();
+      const { version, urls, media = [], pages = [], segments = {} } = await res.json();
       const cache = await caches.open(`nexo-${version}`);
       // In kleinen Häppchen; eine fehlende Datei darf nicht alles abbrechen.
       for (let i = 0; i < urls.length; i += 8) {
@@ -49,8 +50,18 @@ self.addEventListener("install", (event) => {
       await Promise.all(
         pages.map((p) =>
           fetch(p, { headers: { RSC: "1" }, cache: "reload" })
-            .then((r) => (r.ok ? cache.put(rscKey(p), r) : null))
+            .then((r) => (r.ok ? cache.put(rscKey(p), plain(r)) : null))
             .catch(() => {}),
+        ),
+      );
+      // Vorab-Abrufe des Routers: je Seite ein paar kleine Teil-Antworten
+      await Promise.all(
+        Object.entries(segments).flatMap(([p, parts]) =>
+          parts.map((part) =>
+            fetch(p, { headers: { RSC: "1", "Next-Router-Prefetch": "1", "Next-Router-Segment-Prefetch": part }, cache: "reload" })
+              .then((r) => (r.ok ? cache.put(rscKey(p, part), plain(r)) : null))
+              .catch(() => {}),
+          ),
         ),
       );
       const meta = await caches.open(META);
@@ -205,7 +216,15 @@ self.addEventListener("fetch", (event) => {
   if (isStatic(url)) event.respondWith(file(req));
 });
 
-const rscKey = (path) => `/__rsc${path}`;
+/**
+ * Antwort ohne die Markierung „umgeleitet" speichern. Der Server leitet unsere
+ * Abrufe intern um (er ergänzt `?_rsc=…`); bliebe das an der Antwort hängen,
+ * hielte der Router jede für ungültig und fragte 21-mal nach – je Seitenwechsel.
+ */
+const plain = (r) => new Response(r.body, { status: r.status, headers: r.headers });
+
+/** `part` = Teil-Antwort für einen Vorab-Abruf (fehlt = vollständige Fassung der Seite). */
+const rscKey = (path, part) => `/__rsc${path}${part ? `?part=${encodeURIComponent(part)}` : ""}`;
 
 /**
  * Next-Daten (weicher Seitenwechsel): aus DEMSELBEN Build wie die laufende
@@ -215,6 +234,12 @@ const rscKey = (path) => `/__rsc${path}`;
  * ab und lud hart neu (Animationen mittendrin abgeschnitten). Jetzt verhält
  * sich Nexo online wie offline gleich; neue Versionen kommen gesammelt per
  * Update (siehe ServiceWorkerRegister).
+ *
+ * ACHTUNG Vorab-Abrufe: Sie fragen nur nach einem TEIL der Seite (Kopfzeile
+ * `Next-Router-Segment-Prefetch`). Bekommt der Router dort die vollständige
+ * Fassung, verwirft er sie und fragt sofort wieder – endlos, ~80-mal pro
+ * Sekunde (alle Animationen ruckelten). Darum nur die passende Teil-Antwort
+ * oder das Netz, nie die ganze Seite.
  */
 async function rsc(req) {
   const path = new URL(req.url).pathname;
@@ -223,7 +248,9 @@ async function rsc(req) {
     const cache = await caches.open(name);
     // Server-Fassung: beim Installieren je Seite gemerkt; Website (statischer
     // Export): gewöhnliche .txt-Dateien der Offline-Liste (ohne ?_rsc=…).
-    const hit = (await cache.match(rscKey(path))) || (await cache.match(req, { ignoreSearch: true }));
+    const part = req.headers.get("Next-Router-Segment-Prefetch");
+    const file = path.endsWith(".txt") ? await cache.match(req, { ignoreSearch: true }) : undefined;
+    const hit = file || (await cache.match(rscKey(path, part)));
     if (hit) return hit;
   }
   try {
